@@ -1,5 +1,7 @@
 //! Input/output, encoding, hashing, quality profiles, logging, and timing.
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod assembly_output;
 pub mod bit_encoding;
 pub(crate) mod clock;
 pub(crate) mod error;

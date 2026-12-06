@@ -2,7 +2,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use sparrowhawk_asm::{
-    assemble, assemble_with_graph,
+    assemble, assemble_with_graph, assemble_with_graphs,
     graph_works::{
         spelling::{spell_contigs, spell_path, SpellError},
         Assemble, BasicAsm, Contigs,
@@ -461,6 +461,97 @@ fn graph_callback_error_is_propagated() {
         Err(AssemblyError::GraphOutput(_))
     ));
     assert_eq!(calls, 1);
+}
+
+fn small_ladder_source() -> impl ReadSource {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let genome: Vec<_> = (0..2000)
+        .map(|_| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"ACGT"[((seed >> 33) & 3) as usize]
+        })
+        .collect();
+    let records: Vec<OwnedRecord> = (0..=1850)
+        .step_by(5)
+        .flat_map(|i| {
+            let seq = genome[i..i + 150].to_vec();
+            [(seq.clone(), None), (seq, None)]
+        })
+        .collect();
+    IteratorSource::new(move || Ok(records.clone().into_iter().map(Ok)))
+}
+
+#[test]
+fn per_rung_graphs_are_accepted_in_order_and_leave_contigs_unchanged() {
+    let source = small_ladder_source();
+    let options = fixed(&[21, 31, 41]);
+    let mut seen = Vec::new();
+    let result = assemble_with_graphs(&source, &options, &mut |k, graph| {
+        assert_eq!(k, graph.k());
+        assert!(graph.node_count() > 0);
+        assert!(graph.validate().is_ok());
+        seen.push(k);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, result.completed_k_values());
+    assert_eq!(seen, [21, 31, 41]);
+    assert_eq!(
+        sequences(&result),
+        sequences(&assemble(&source, &options).unwrap())
+    );
+}
+
+#[test]
+fn both_graph_apis_export_the_last_accepted_graph_after_a_stop() {
+    let source = small_ladder_source();
+    let options = fixed(&[21, 145]);
+    let mut per_rung = Vec::new();
+    let result = assemble_with_graphs(&source, &options, &mut |k, graph| {
+        per_rung.push((k, graph.get_gfa_string()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(result.completed_k_values(), [21]);
+    assert_eq!(result.stopped_at().map(|(k, _)| k), Some(145));
+    assert_eq!(per_rung.len(), 1);
+    let mut final_graph = Vec::new();
+    let result = assemble_with_graph(&source, &options, &mut |graph| {
+        final_graph.push((graph.k(), graph.get_gfa_string()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(final_graph, per_rung);
+    assert_eq!(result.completed_k_values(), [21]);
+}
+
+#[test]
+fn a_later_per_rung_callback_error_is_fatal_with_k_and_cause() {
+    let mut seen = Vec::new();
+    let result = assemble_with_graphs(
+        &small_ladder_source(),
+        &fixed(&[21, 31, 41]),
+        &mut |k, _| {
+            seen.push(k);
+            if k == 31 {
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "graph writer failed",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    let Err(AssemblyError::GraphOutput(error)) = result else {
+        panic!("callback failure must propagate");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    assert!(error.to_string().contains("k=31"));
+    assert!(error.to_string().contains("graph writer failed"));
+    assert_eq!(seen, [21, 31]);
 }
 #[test]
 fn repeated_calls_work_without_global_initialisation() {

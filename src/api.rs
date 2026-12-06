@@ -3,7 +3,9 @@
 use crate::{
     cli::*,
     graph_works::corrector::{CorrectionOpts, DEFAULT_EC_COVERAGE_RATIO, DEFAULT_POP_RATIO},
-    pipeline::{preprocess_step, run_ladder, BuildOpts, LadderState},
+    pipeline::{
+        preprocess_step, run_ladder, run_ladder_observed, BuildOpts, LadderOutput, LadderState,
+    },
     preprocessing::{
         read_store::{PackedSeq, PackedSeqs},
         PeakSource,
@@ -192,6 +194,7 @@ impl<'a> From<&AssemblyOptions> for BuildOpts<'a> {
             ec_ratio: o.ec_ratio,
             ec_require_both_flanks: o.ec_require_both_flanks,
             min_contig_length: o.min_contig_length,
+            #[cfg(not(target_family = "wasm"))]
             keep_intermediate_contigs: false,
             no_histo: true,
             debug_quality_floors: false,
@@ -248,24 +251,63 @@ pub fn assemble<S: ReadSource>(
     reads: &S,
     options: &AssemblyOptions,
 ) -> Result<Assembly, AssemblyError> {
-    assemble_inner(reads, options, None)
+    assemble_inner(reads, options, None, None)
 }
 
-/// Assemble with a borrowed corrected graph callback, before collapse at the final resolved k.
-/// This allows you to e.g. save the graph before we collapse it, or check it out yourself
-/// Biologically stopped ladders and unresolved final steps send no graph. Callback errors are fatal.
+/// Assemble with one callback for the last accepted rung's corrected graph, before collapse.
+/// The callback runs after the ladder finishes, including a biological early stop, and only
+/// after spelling and acceptance succeed. Callback errors are fatal. Graph-local node IDs
+/// may be compacted in the retained snapshot. Use [`assemble_with_graphs`] for every rung.
 pub fn assemble_with_graph<S: ReadSource>(
     reads: &S,
     options: &AssemblyOptions,
     graph_sink: &mut dyn FnMut(&DbgGraph) -> io::Result<()>,
 ) -> Result<Assembly, AssemblyError> {
-    assemble_inner(reads, options, Some(graph_sink))
+    assemble_inner(reads, options, Some(graph_sink), None)
+}
+
+/// Assemble with a callback for each accepted rung's k and corrected graph, in ladder order.
+/// A callback runs after spelling and acceptance, before the next rung starts. Rejected rungs
+/// send no graph. Callback errors are fatal; earlier callback side effects belong to the caller.
+/// Graph-local node IDs may be compacted. No graph is retained after its callback returns.
+pub fn assemble_with_graphs<S: ReadSource>(
+    reads: &S,
+    options: &AssemblyOptions,
+    graph_sink: &mut dyn FnMut(usize, &DbgGraph) -> io::Result<()>,
+) -> Result<Assembly, AssemblyError> {
+    assemble_inner(
+        reads,
+        options,
+        None,
+        Some(&mut EachGraphOutput { sink: graph_sink }),
+    )
+}
+
+struct EachGraphOutput<'a> {
+    sink: &'a mut dyn FnMut(usize, &DbgGraph) -> io::Result<()>,
+}
+impl LadderOutput for EachGraphOutput<'_> {
+    fn accepted(
+        &mut self,
+        k: usize,
+        _: bool,
+        _: bool,
+        _: &PackedSeqs,
+        graph: Option<DbgGraph>,
+    ) -> Result<(), AssemblyError> {
+        (self.sink)(
+            k,
+            graph.as_ref().expect("graph requested by per-rung output"),
+        )
+        .map_err(AssemblyError::GraphOutput)
+    }
 }
 
 fn assemble_inner<S: ReadSource>(
     reads: &S,
     options: &AssemblyOptions,
     graph_sink: Option<GraphSink<'_>>,
+    each_graph: Option<&mut dyn LadderOutput>,
 ) -> Result<Assembly, AssemblyError> {
     options.validate()?;
     let opts = BuildOpts::from(options);
@@ -273,7 +315,11 @@ fn assemble_inner<S: ReadSource>(
     let mut times = vec![Instant::now()];
     let mut state = LadderState::new(&opts, reads, requested, !cfg!(target_family = "wasm"))?;
     let first = preprocess_step(&opts, reads, 0, &mut state, &mut times)?;
-    let sequences = run_ladder(&opts, reads, &mut state, first, &mut times, graph_sink)?;
+    let sequences = if each_graph.is_some() {
+        run_ladder_observed(&opts, reads, &mut state, first, &mut times, each_graph)?
+    } else {
+        run_ladder(&opts, reads, &mut state, first, &mut times, graph_sink)?
+    };
     Ok(Assembly {
         sequences,
         min_contig_length: options.min_contig_length,

@@ -10,7 +10,7 @@ use crate::preprocessing::{
 use crate::utils::{
     bit_encoding::{UInt, U256, U512},
     clock::Instant,
-    io_utils, qual_profile,
+    qual_profile,
     reads::{self, ReadSource},
 };
 use crate::{post_state, AssemblyError, QualOpts};
@@ -52,6 +52,7 @@ pub(crate) struct BuildOpts<'a> {
     /// Minimum contig sequence length written to FASTA.
     pub(crate) min_contig_length: usize,
     /// Multi-k: also write each intermediate k's contigs.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) keep_intermediate_contigs: bool,
     pub(crate) no_histo: bool,
     pub(crate) debug_quality_floors: bool,
@@ -194,7 +195,7 @@ pub(crate) fn preprocess_step<S: ReadSource>(
         _ => 512,
     };
     log::info!("k={k}: using {bits}-bit representation");
-    match k {
+    step_call(k, "preprocessing", || match k {
         3..=32 => {
             preprocess_step_at::<u64, S>(opts, reads, step, state, timevec).map(Preprocessed::W64)
         }
@@ -207,7 +208,7 @@ pub(crate) fn preprocess_step<S: ReadSource>(
         _ => {
             preprocess_step_at::<U512, S>(opts, reads, step, state, timevec).map(Preprocessed::W512)
         }
-    }
+    })
 }
 
 /// The first k reads the input, packing or measuring it, and settles the ladder; a later k counts from
@@ -407,26 +408,25 @@ fn assemble_step(
     state: &mut LadderState,
     counted: Preprocessed,
     timevec: &mut Vec<Instant>,
-    graph_sink: &mut Option<crate::api::GraphSink<'_>>,
-) -> Result<(), AssemblyError> {
+    capture_graph: bool,
+) -> Result<Option<crate::DbgGraph>, AssemblyError> {
     match counted {
-        Preprocessed::W64(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W128(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W256(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W512(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
+        Preprocessed::W64(c) => assemble_step_at(opts, step, state, c, timevec, capture_graph),
+        Preprocessed::W128(c) => assemble_step_at(opts, step, state, c, timevec, capture_graph),
+        Preprocessed::W256(c) => assemble_step_at(opts, step, state, c, timevec, capture_graph),
+        Preprocessed::W512(c) => assemble_step_at(opts, step, state, c, timevec, capture_graph),
     }
 }
 
-/// Assemble one step and keep its contigs for the next k. The graph goes to `graph_sink` only at the
-/// last k, and only when its contigs are sure to be kept.
+/// Assemble one step, returning its corrected graph only after the contigs are accepted.
 fn assemble_step_at<IntT: for<'a> UInt<'a>>(
     opts: &BuildOpts,
     step: usize,
     state: &mut LadderState,
     mut assembly: preprocessing::PreprocessedK<IntT>,
     timevec: &mut Vec<Instant>,
-    graph_sink: &mut Option<crate::api::GraphSink<'_>>,
-) -> Result<(), AssemblyError> {
+    capture_graph: bool,
+) -> Result<Option<crate::DbgGraph>, AssemblyError> {
     let k = state.ks[step];
     // An unresolved cutoff must beat the previous contigs, so they are kept until it has; otherwise
     // they are carried into the count-map by now and dead weight.
@@ -434,13 +434,12 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
     let previous = unresolved.then(|| std::mem::replace(&mut state.contigs, PackedSeqs::new(true)));
     state.contigs = PackedSeqs::new(true);
 
-    let last = step + 1 == state.ks.len();
-    // A k that may still be rejected sends no graph, as a stopped ladder never has.
-    let sink = if last && !unresolved {
-        graph_sink.take()
-    } else {
-        None
+    let mut snapshot = None;
+    let mut capture = |graph: &crate::DbgGraph| {
+        snapshot = Some(graph_works::snapshot_graph(graph));
+        Ok(())
     };
+    let sink = capture_graph.then_some(&mut capture as crate::api::GraphSink<'_>);
     let correction = opts.correction(k, assembly.genomic_peak, assembly.used_min_count);
     let contigs = graph_works::BasicAsm::assemble_timed::<IntT>(
         k,
@@ -459,11 +458,6 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
         state.contigs.len(),
         state.contigs.iter().map(|s| s.len()).sum::<usize>()
     );
-    if !last && opts.keep_intermediate_contigs {
-        let path =
-            Path::new(opts.output_dir).join(format!("{}_k{k}_contigs.fasta", opts.output_prefix));
-        io_utils::save_sequences_as_fasta(&state.contigs, opts.min_contig_length, path);
-    }
     if let Some(previous) = previous {
         let (new, old) = (
             aun(&state.contigs, opts.min_contig_length),
@@ -477,7 +471,7 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
             "k={k}: kept despite an unresolved cutoff, as auN rose from {old:.1} to {new:.1}."
         );
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 // The ladder
@@ -531,7 +525,13 @@ impl LadderState {
         requested: Option<&[usize]>,
         in_memory: bool,
     ) -> Result<Self, AssemblyError> {
-        let floors = quality_floors(opts, reads)?;
+        let initial_k = requested
+            .and_then(|ks| ks.first())
+            .copied()
+            .unwrap_or(DEFAULT_KMER_LADDER[0]);
+        let floors = step_call(initial_k, "quality profiling", || {
+            quality_floors(opts, reads)
+        })?;
         let multik = requested.is_none_or(|ks| ks.len() > 1);
         if let Some(ks) = requested.filter(|_| multik) {
             post_ladder(ks);
@@ -608,23 +608,106 @@ pub(crate) fn run_ladder<S: ReadSource>(
     state: &mut LadderState,
     first: Preprocessed,
     timevec: &mut Vec<Instant>,
-    mut graph_sink: Option<crate::api::GraphSink<'_>>,
+    graph_sink: Option<crate::api::GraphSink<'_>>,
+) -> Result<PackedSeqs, AssemblyError> {
+    match graph_sink {
+        Some(sink) => run_ladder_observed(
+            opts,
+            reads,
+            state,
+            first,
+            timevec,
+            Some(&mut FinalGraphOutput { sink, graph: None }),
+        ),
+        None => run_ladder_observed(opts, reads, state, first, timevec, None),
+    }
+}
+
+/// Receives completed rungs, after spelling and acceptance, before the next count starts.
+pub(crate) trait LadderOutput {
+    fn needs_graph(&self) -> bool {
+        true
+    }
+    fn accepted(
+        &mut self,
+        k: usize,
+        multik: bool,
+        last: bool,
+        contigs: &PackedSeqs,
+        graph: Option<crate::DbgGraph>,
+    ) -> Result<(), AssemblyError>;
+    fn finish(&mut self) -> Result<(), AssemblyError> {
+        Ok(())
+    }
+}
+
+struct FinalGraphOutput<'a> {
+    sink: crate::api::GraphSink<'a>,
+    graph: Option<crate::DbgGraph>,
+}
+impl LadderOutput for FinalGraphOutput<'_> {
+    fn accepted(
+        &mut self,
+        _: usize,
+        _: bool,
+        _: bool,
+        _: &PackedSeqs,
+        graph: Option<crate::DbgGraph>,
+    ) -> Result<(), AssemblyError> {
+        self.graph = graph;
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), AssemblyError> {
+        if let Some(graph) = self.graph.take() {
+            step_call(graph.k(), "final graph callback", || {
+                (self.sink)(&graph).map_err(AssemblyError::GraphOutput)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Run with optional accepted-rung output; no graph snapshot is allocated without a consumer.
+pub(crate) fn run_ladder_observed<S: ReadSource>(
+    opts: &BuildOpts,
+    reads: &S,
+    state: &mut LadderState,
+    first: Preprocessed,
+    timevec: &mut Vec<Instant>,
+    mut output: Option<&mut dyn LadderOutput>,
 ) -> Result<PackedSeqs, AssemblyError> {
     let mut counted = Ok(first);
     let mut step = 0;
     loop {
-        let outcome =
-            counted.and_then(|c| assemble_step(opts, step, state, c, timevec, &mut graph_sink));
-        if let Err(error) = outcome {
-            match error {
-                AssemblyError::Preprocessing(error) if step > 0 => {
+        let k = state.ks[step];
+        let capture = output.as_ref().is_some_and(|out| out.needs_graph());
+        let outcome = counted.and_then(|c| {
+            step_call(k, "graph assembly and spelling", || {
+                assemble_step(opts, step, state, c, timevec, capture)
+            })
+        });
+        let graph = match outcome {
+            Ok(graph) => graph,
+            Err(error) => match error {
+                AssemblyError::Preprocessing(error) if state.completed_steps > 0 => {
                     let reason = error.to_string();
-                    log::warn!("Stopping the multi-k ladder at k={}: {reason}. Keeping the k={} contigs; a stopped ladder writes no graph.", state.ks[step], state.ks[step - 1]);
+                    log::warn!("Stopping the multi-k ladder at k={k}: {reason}. Keeping the k={} assembly.", state.ks[state.completed_steps - 1]);
                     state.stopped_at = Some((state.ks[step], reason));
                     break;
                 }
                 error => return Err(error),
-            }
+            },
+        };
+        if let Some(out) = output.as_deref_mut() {
+            step_call(k, "accepted-rung output", || {
+                out.accepted(
+                    k,
+                    state.multik,
+                    step + 1 == state.ks.len(),
+                    &state.contigs,
+                    graph,
+                )
+            })?;
         }
         state.completed_steps = step + 1;
         step += 1;
@@ -633,7 +716,36 @@ pub(crate) fn run_ladder<S: ReadSource>(
         }
         counted = preprocess_step(opts, reads, step, state, timevec);
     }
+    if let Some(out) = output {
+        out.finish()?;
+    }
     Ok(std::mem::replace(&mut state.contigs, PackedSeqs::new(true)))
+}
+
+/// A failed native step never resumes using potentially inconsistent internal state.
+/// Browser builds propagate regular errors; WebAssembly panics cannot unwind.
+fn step_call<T>(
+    k: usize,
+    operation: &'static str,
+    f: impl FnOnce() -> Result<T, AssemblyError>,
+) -> Result<T, AssemblyError> {
+    #[cfg(not(target_family = "wasm"))]
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "panic without a string diagnostic".into());
+            Err(AssemblyError::Internal {
+                k,
+                operation,
+                message,
+            })
+        });
+    #[cfg(target_family = "wasm")]
+    let result = f();
+    result.map_err(|error| error.at_k(k, operation))
 }
 
 /// The ceiling for later k: the higher of two consecutive choices once both are below the current
@@ -1040,7 +1152,7 @@ mod multik_tests {
     }
 
     /// A later k whose single-copy peak is below `MIN_LADDER_PEAK` is not assembled: the ladder ends on
-    /// the previous k's contigs and sends no graph. At k=145 the simulated reads see each k-mer at
+    /// the previous k's contigs and exports that graph. At k=145 the simulated reads see each k-mer at
     /// most 4 times.
     #[test]
     fn a_later_k_with_too_low_a_peak_stops_the_ladder() {
@@ -1049,7 +1161,7 @@ mod multik_tests {
         let mut times = vec![Instant::now()];
         let mut state = LadderState::new(&opts, &reads, Some(&[21, 145]), true).unwrap();
         let first = preprocess_step(&opts, &reads, 0, &mut state, &mut times).unwrap();
-        assemble_step(&opts, 0, &mut state, first, &mut times, &mut None).unwrap();
+        assemble_step(&opts, 0, &mut state, first, &mut times, false).unwrap();
         let k21 = ascii(&state.contigs);
         assert!(spells(&k21, &genome), "no k=21 contig spells the genome");
         let Err(error) = preprocess_step(&opts, &reads, 1, &mut state, &mut times) else {
@@ -1060,7 +1172,8 @@ mod multik_tests {
         let mut state = LadderState::new(&opts, &reads, Some(&[21, 145]), true).unwrap();
         let first = preprocess_step(&opts, &reads, 0, &mut state, &mut times).unwrap();
         let mut graphs = 0;
-        let mut count_graph = |_: &DbgGraph| {
+        let mut count_graph = |graph: &DbgGraph| {
+            assert_eq!(graph.k(), 21);
             graphs += 1;
             Ok(())
         };
@@ -1076,11 +1189,11 @@ mod multik_tests {
         assert_eq!(ascii(&contigs), k21);
         assert_eq!(state.completed_steps, 1);
         assert_eq!(state.stopped_at.as_ref().map(|(k, _)| *k), Some(145));
-        assert_eq!(graphs, 0, "a stopped ladder sends no graph");
+        assert_eq!(graphs, 1, "a stopped ladder sends its last accepted graph");
     }
 
     /// A later k whose cutoff is unresolved is kept only if it raises auN over the previous contigs,
-    /// which are restored otherwise; either way it sends no graph, since it might have been refused.
+    /// which are restored otherwise. Only an accepted candidate returns its graph.
     /// The flag is set by hand on a resolved k=31 count: the gate reads nothing else of it.
     #[test]
     fn an_unresolved_k_is_kept_only_if_it_raises_aun() {
@@ -1110,29 +1223,18 @@ mod multik_tests {
             }
             state.contigs = previous(lengths);
             let old = ascii(&state.contigs);
-            let mut graphs = 0;
-            let mut count_graph = |_: &DbgGraph| {
-                graphs += 1;
-                Ok(())
-            };
-            let outcome = assemble_step(
-                &opts,
-                1,
-                &mut state,
-                counted,
-                &mut times,
-                &mut Some(&mut count_graph),
-            );
-            assert_eq!(graphs, 0, "{lengths:?}: an unresolved k sends no graph");
+            let outcome = assemble_step(&opts, 1, &mut state, counted, &mut times, true);
             let new = ascii(&state.contigs);
             if kept {
-                assert!(outcome.is_ok(), "{lengths:?}: {:?}", outcome.err());
+                assert_eq!(outcome.unwrap().unwrap().k(), 31);
                 assert!(
                     spells(&new, &genome),
                     "{lengths:?}: no contig spells the genome"
                 );
             } else {
-                let error = outcome.expect_err("auN did not rise");
+                let Err(error) = outcome else {
+                    panic!("auN did not rise");
+                };
                 assert!(error.to_string().contains("auN"), "{error}");
                 assert_eq!(
                     new, old,
@@ -1142,38 +1244,54 @@ mod multik_tests {
         }
     }
     #[test]
-    fn a_later_k_input_error_is_fatal_in_the_reread_path() {
-        let (_, reads) = simulated_reads();
-        let opens = Cell::new(0);
-        let source = crate::IteratorSource::new(|| {
-            opens.set(opens.get() + 1);
-            if opens.get() == 1 {
-                Ok(reads
-                    .records
-                    .clone()
-                    .into_iter()
-                    .map(Ok)
-                    .collect::<Vec<_>>()
-                    .into_iter())
+    fn a_later_k_input_error_or_panic_is_fatal_in_the_reread_path() {
+        for panics in [false, true] {
+            let (_, reads) = simulated_reads();
+            let opens = Cell::new(0);
+            let source = crate::IteratorSource::new(|| {
+                opens.set(opens.get() + 1);
+                if opens.get() == 1 {
+                    Ok(reads
+                        .records
+                        .clone()
+                        .into_iter()
+                        .map(Ok)
+                        .collect::<Vec<_>>()
+                        .into_iter())
+                } else {
+                    assert!(!panics, "later-k parser panic");
+                    Ok(vec![Err(std::io::Error::other("later-k read failure"))].into_iter())
+                }
+            });
+            let options = crate::AssemblyOptions {
+                k_values: vec![21, 31],
+                min_count: Some(2),
+                min_qual: Some(0),
+                use_bloom: false,
+                ..crate::AssemblyOptions::default()
+            };
+            let opts = BuildOpts::from(&options);
+            let mut times = vec![Instant::now()];
+            let mut state =
+                LadderState::new(&opts, &source, Some(&options.k_values), false).unwrap();
+            let first = preprocess_step(&opts, &source, 0, &mut state, &mut times).unwrap();
+            let result = run_ladder(&opts, &source, &mut state, first, &mut times, None);
+            let error = result.err().expect("later input failure must be fatal");
+            assert!(error.to_string().contains("k=31"), "{error}");
+            assert!(error.to_string().contains("preprocessing"), "{error}");
+            if panics {
+                assert!(matches!(
+                    error,
+                    crate::AssemblyError::Internal { k: 31, .. }
+                ));
+                assert!(error.to_string().contains("later-k parser panic"));
             } else {
-                Ok(vec![Err(std::io::Error::other("later-k read failure"))].into_iter())
+                assert!(matches!(error, crate::AssemblyError::Input(_)));
+                assert!(error.to_string().contains("later-k read failure"));
             }
-        });
-        let options = crate::AssemblyOptions {
-            k_values: vec![21, 31],
-            min_count: Some(2),
-            min_qual: Some(0),
-            use_bloom: false,
-            ..crate::AssemblyOptions::default()
-        };
-        let opts = BuildOpts::from(&options);
-        let mut times = vec![Instant::now()];
-        let mut state = LadderState::new(&opts, &source, Some(&options.k_values), false).unwrap();
-        let first = preprocess_step(&opts, &source, 0, &mut state, &mut times).unwrap();
-        let result = run_ladder(&opts, &source, &mut state, first, &mut times, None);
-        assert!(matches!(result, Err(crate::AssemblyError::Input(_))));
-        assert_eq!(state.completed_steps, 1);
-        assert!(state.stopped_at.is_none());
-        assert_eq!(opens.get(), 2);
+            assert_eq!(state.completed_steps, 1);
+            assert!(state.stopped_at.is_none());
+            assert_eq!(opens.get(), 2);
+        }
     }
 }

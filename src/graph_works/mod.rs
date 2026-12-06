@@ -227,6 +227,29 @@ impl BasicAsm {
     }
 }
 
+/// Copy a corrected graph for deferred export. Graph-local node IDs are compacted;
+/// node paths, coverage, orientation, directed edges, and multiplicity are preserved.
+/// The graph crate does not implement Clone. The assembly always collapses the original,
+/// so capturing an export cannot affect contig traversal or ordering.
+pub(crate) fn snapshot_graph(graph: &DbgGraph) -> DbgGraph {
+    let mut snapshot = DbgGraph::new(graph.k());
+    let nodes: std::collections::HashMap<_, _> = graph
+        .node_indices()
+        .map(|id| {
+            (
+                id,
+                snapshot.add_node(graph.node_weight(id).unwrap().clone()),
+            )
+        })
+        .collect();
+    for from in graph.node_indices() {
+        for (to, edge_type) in graph.outgoing_edges(from).into_iter().rev() {
+            snapshot.add_edge(nodes[&from], nodes[&to], edge_type);
+        }
+    }
+    snapshot
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +261,50 @@ mod tests {
         collections::{HashMap, HashSet},
         hash::BuildHasherDefault,
     };
+
+    #[test]
+    fn export_snapshot_preserves_paths_weights_and_every_directed_connection() {
+        let mut graph = DbgGraph::new(31);
+        let a = graph.add_node(NodeStruct {
+            counts: 7,
+            abs_ind: vec![11, 12],
+            innerdir: Some(EdgeType::MaxToMin),
+        });
+        let hole = graph.add_node(NodeStruct {
+            counts: 0,
+            abs_ind: vec![99],
+            innerdir: None,
+        });
+        let b = graph.add_node(NodeStruct {
+            counts: 13,
+            abs_ind: vec![21, 22, 23],
+            innerdir: Some(EdgeType::MinToMin),
+        });
+        graph.remove_node(hole);
+        graph.add_bi_edge(a, b, EdgeType::MinToMax);
+        graph.add_edge(a, b, EdgeType::MinToMax);
+        graph.add_edge(a, a, EdgeType::MaxToMin);
+        let snapshot = snapshot_graph(&graph);
+        assert_eq!(snapshot.k(), graph.k());
+        assert_eq!(snapshot.node_count(), graph.node_count());
+        assert_eq!(snapshot.edge_count(), graph.edge_count());
+        for (original, copied) in graph.node_indices().zip(snapshot.node_indices()) {
+            assert_eq!(graph.node_weight(original), snapshot.node_weight(copied));
+            let connections = |g: &DbgGraph, node| {
+                let mut edges: Vec<_> = g
+                    .outgoing_edges(node)
+                    .into_iter()
+                    .map(|(to, ty)| (g.node_weight(to).unwrap().abs_ind.clone(), ty))
+                    .collect();
+                edges.sort();
+                edges
+            };
+            assert_eq!(
+                connections(&graph, original),
+                connections(&snapshot, copied)
+            );
+        }
+    }
 
     /// The packed k-mers of `seq`, and the `IndexedKmers` preprocessing would build from them.
     #[allow(clippy::type_complexity)]

@@ -136,10 +136,41 @@ class), and counts every later k from there. If you prefer to do a faster, singl
 
 In the same folder as the output FASTA file, the graph before collapsing will be exported in [DOT](https://en.wikipedia.org/wiki/DOT_%28graph_description_language%29), and [GFA](https://gfa-spec.github.io/GFA-spec/) versions 1.1 and 2 as `prefix_graph.dot`, `prefix_graph.gfa`, and `prefix_graph.gfa2` respectively. Two native diagnostic plots of the k-mer frequency spectrum are saved beside them: `prefix_kmerspectrum.png`, linear and capped at three times the empirical peak's height (unbounded without a peak), and `prefix_kmerspectrum_log.png`, with a logarithmic Y axis. Each is also written as SVG. Runs using automatic count selection overlay the fitted error, single-copy, and repeat components, the total mixture, the empirical valley and peak, the fitted single-copy mean and mode, and the error/genome crossover. With Bloom counting, the plots show both the rescaled sketch used for fitting and the raw Bloom count map. These optional files can be avoided with the corresponding arguments.
 
+Multi-k runs also export every accepted rung's corrected graph as `prefix_k<k>_graph.dot`,
+`prefix_k<k>_graph.gfa`, and `prefix_k<k>_graph.gfa2`. The standard `prefix_graph.*` files
+contain the last accepted rung's graph, matching `prefix_contigs.fasta`. Each rung uses the
+reads and contigs carried from the previous accepted rung; there is no separate merged graph
+across different k values. `--no-graphs` disables both the per-k and final graph files.
+`--keep-intermediate-contigs` additionally writes accepted intermediate contigs as
+`prefix_k<k>_contigs.fasta`; contigs from a rejected rung are never published.
+
+A later rung rejected for insufficient sequence evidence or a failed improvement check ends
+the ladder successfully, with a warning naming the rejected k, reason, and retained k. For
+example, if k=145 is rejected after k=21 succeeds, the final graph and contigs remain those
+of k=21. An unresolved cutoff that passes the existing improvement check is accepted and
+gets the same graph outputs as other accepted rungs. A failure at the first rung is fatal.
+
+The native CLI checkpoints the final contigs and graph files after each accepted rung.
+Files are staged and explicitly flushed before publication; publication errors trigger
+restoration of the previous outputs. Fatal input, output, or internal failures report the
+failing k and operation, exit nonzero, and leave completed rung outputs available. If the
+filesystem also prevents restoration, the error identifies the directory holding recovery
+files. Publication does not provide an atomic multi-file snapshot to concurrent readers or
+guarantee recovery from a process or machine crash.
+
 ## Rust library API
 
 Use `assemble()` with `AssemblyOptions` for the complete assembly pipeline, or run
 preprocessing, graph assembly, spelling, and FASTA writing separately.
+
+`assemble_with_graph()` calls its graph callback once with the last accepted rung's corrected
+graph, including after a biological early stop. `assemble_with_graphs()` instead calls
+`FnMut(usize, &DbgGraph) -> std::io::Result<()>` for every accepted rung in ascending k order.
+Callbacks run after spelling and acceptance, and rejected rungs send no graph. Callback
+errors are fatal; the caller owns any files or other side effects it creates. Graphs are
+borrowed snapshots of the corrected graph before collapse; their node IDs are local to
+each snapshot and may be compacted. Assembly without a graph consumer takes no snapshots.
+The browser retains its existing final-graph download interface.
 
 To use this checkout as a dependency, adjust the path below:
 

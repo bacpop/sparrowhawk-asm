@@ -248,7 +248,7 @@ pub struct Args {
     #[arg(long, default_value_t = DEFAULT_MIN_CONTIG_LENGTH_NTS)]
     pub min_contig_length: usize,
 
-    /// Multi-k: also write each intermediate k's contigs as `<prefix>_k<k>_contigs.fasta`.
+    /// Multi-k: also write each accepted intermediate k's contigs as `<prefix>_k<k>_contigs.fasta`.
     #[arg(long, default_value_t = false)]
     pub keep_intermediate_contigs: bool,
 
@@ -262,8 +262,8 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub debug_quality_floors: bool,
 
-    /// By default, Sparrowhawk will extract the graph just before collapse and save it in your output folder
-    /// in the DOT, GFAv1.1 and GFAv2 formats. Use this argument if you want it to not do this
+    /// Disable graph output. By default, write DOT, GFA 1.1 and GFA 2 for each accepted
+    /// multi-k rung as `<prefix>_k<k>_graph.*`, and the last accepted graph as `<prefix>_graph.*`.
     #[arg(long, default_value_t = false)]
     pub no_graphs: bool,
 

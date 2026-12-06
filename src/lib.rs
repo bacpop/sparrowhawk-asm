@@ -40,17 +40,21 @@ pub mod utils;
 
 use crate::cli::*;
 #[cfg(target_family = "wasm")]
+use crate::pipeline::run_ladder;
+#[cfg(target_family = "wasm")]
 use crate::pipeline::Preprocessed;
-use crate::pipeline::{preprocess_step, run_ladder, BuildOpts, LadderState};
+use crate::pipeline::{preprocess_step, BuildOpts, LadderState};
+#[cfg(target_family = "wasm")]
+use crate::utils::io_utils;
 #[cfg(not(target_family = "wasm"))]
 use crate::utils::io_utils::get_input_list;
-use crate::utils::{clock::Instant, io_utils, logging, reads};
+use crate::utils::{clock::Instant, logging, reads};
 use std::fmt;
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
 // Re-export core graph types so callers do not need to depend on sparrowhawk-graph directly.
-pub use api::{assemble, assemble_with_graph, Assembly, AssemblyOptions};
+pub use api::{assemble, assemble_with_graph, assemble_with_graphs, Assembly, AssemblyOptions};
 pub use sparrowhawk_graph::{
     CarryType, DbgGraph, EdgeId, EdgeType, EdgeWeight, Idx, NodeId, NodeStruct, SerializedContigs,
 };
@@ -97,26 +101,6 @@ impl fmt::Display for QualOpts {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn post_state(_state: &str) {}
 
-/// Writes the corrected graph, before its collapse, as `<base>.dot`, `.gfa` and `.gfa2`.
-#[cfg(not(target_family = "wasm"))]
-fn write_graph_files(graph: &DbgGraph, base: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    // Append extensions: replacing one would discard dots in the caller's prefix.
-    for (extension, render) in [
-        ("dot", DbgGraph::get_dot_string as fn(&DbgGraph) -> String),
-        ("gfa", DbgGraph::get_gfa_string),
-        ("gfa2", DbgGraph::get_gfa2_string),
-    ] {
-        let mut path = base.as_os_str().to_owned();
-        path.push(format!(".{extension}"));
-        let mut out = std::io::BufWriter::new(std::fs::File::create(PathBuf::from(path))?);
-        let text = render(graph);
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
-    }
-    Ok(())
-}
-
 #[doc(hidden)]
 #[cfg(not(target_family = "wasm"))]
 pub fn run_cli() {
@@ -150,8 +134,10 @@ pub fn run_cli() {
 
     // Create the output directory if it does not exist, so every write below can assume it is
     // there.
-    std::fs::create_dir_all(output_dir)
-        .unwrap_or_else(|e| panic!("cannot create output directory {output_dir:?}: {e}"));
+    if let Err(error) = std::fs::create_dir_all(output_dir) {
+        eprintln!("error: cannot create output directory {output_dir:?}: {error}");
+        std::process::exit(1);
+    }
 
     let outputlogfile: PathBuf = Path::new(output_dir).join(format!("{output_prefix}_log.txt"));
     if *verbose {
@@ -204,15 +190,6 @@ pub fn run_cli() {
         );
     }
 
-    // No extension here: `write_graph_files` appends .dot/.gfa/.gfa2 to this base path.
-    let out_path_graph: Option<PathBuf> = if *no_graphs {
-        None
-    } else {
-        Some(Path::new(output_dir).join(format!("{output_prefix}_graph")))
-    };
-
-    let output: PathBuf = Path::new(output_dir).join(format!("{output_prefix}_contigs.fasta"));
-
     // Finished checks, let's put all the options in a convenient struct...
     let mut opts = BuildOpts::from(&AssemblyOptions::from(&args));
     opts.keep_intermediate_contigs = *keep_intermediate_contigs;
@@ -231,27 +208,26 @@ pub fn run_cli() {
         eprintln!("error: {error}");
         std::process::exit(1)
     });
-    let mut write_graph = out_path_graph
-        .as_deref()
-        .map(|path| move |graph: &DbgGraph| write_graph_files(graph, path));
-    let graph_sink = write_graph
-        .as_mut()
-        .map(|write| write as &mut dyn FnMut(&DbgGraph) -> std::io::Result<()>);
+    let mut output = utils::assembly_output::AssemblyFiles::new(&opts, !no_graphs);
 
     // A single k runs as a ladder of one step; only multi-k packs the reads for later steps.
     let built = LadderState::new(&opts, &reads, k.as_deref(), true).and_then(|mut ladder| {
         preprocess_step(&opts, &reads, 0, &mut ladder, &mut timevec).and_then(|first| {
-            run_ladder(&opts, &reads, &mut ladder, first, &mut timevec, graph_sink)
+            pipeline::run_ladder_observed(
+                &opts,
+                &reads,
+                &mut ladder,
+                first,
+                &mut timevec,
+                Some(&mut output),
+            )
         })
     });
 
-    // In any case, save output contigs
-    match built {
-        Ok(contigs) => io_utils::save_sequences_as_fasta(&contigs, opts.min_contig_length, output),
-        Err(error) => {
-            eprintln!("error: {error}");
-            std::process::exit(1);
-        }
+    // Every accepted rung has already published a complete set of output files.
+    if let Err(error) = built {
+        eprintln!("error: {error}");
+        std::process::exit(1);
     }
 
     timevec.push(Instant::now());
