@@ -244,7 +244,8 @@ pub struct Args {
     pub no_dead_end_coverage: bool,
 
     /// Minimum contig sequence length written to FASTA, in nucleotides. Contigs with exactly
-    /// this length are retained.
+    /// this length are retained. Graph files leave out segments with no links shorter than this:
+    /// each would be a contig of its own, left out of the FASTA.
     #[arg(long, default_value_t = DEFAULT_MIN_CONTIG_LENGTH_NTS)]
     pub min_contig_length: usize,
 

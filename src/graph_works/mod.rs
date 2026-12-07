@@ -17,7 +17,8 @@ use self::{
     shrinker::Shrinkable,
 };
 use crate::utils::{bit_encoding::UInt, clock::Instant};
-use sparrowhawk_graph::{DbgGraph, SerializedContigs};
+use sparrowhawk_graph::{DbgGraph, NodeId, SerializedContigs};
+use std::collections::HashMap;
 
 ////////////////////////////////////////////////////////////////////////
 /// Output from the assembler.
@@ -224,6 +225,48 @@ impl BasicAsm {
 
         Ok(contigs)
     }
+}
+
+/// A copy of `graph` without its segments that have no links and are shorter than `min_length`, or
+/// `None` if it has none: what graph files hold under `--min-contig-length`. Such a segment collapses
+/// into a contig of its own, of the segment's length, which FASTA output leaves out under the same
+/// minimum. Linked segments stay whatever their length, so no link is cut; a segment linked only to
+/// itself is linked. The graph crate has no `Clone`, so the copy is rebuilt through its public API,
+/// with node and edge IDs renumbered.
+pub(crate) fn without_short_isolated_segments(
+    graph: &DbgGraph,
+    min_length: usize,
+) -> Option<DbgGraph> {
+    // A segment spells its first k-mer, then one base for each further k-mer.
+    let dropped = |node: NodeId| {
+        graph.in_degree(node) == 0
+            && graph.out_degree(node) == 0
+            && graph
+                .node_weight(node)
+                .is_some_and(|segment| graph.k() + segment.abs_ind.len() - 1 < min_length)
+    };
+    if !graph.node_indices().any(dropped) {
+        return None;
+    }
+    let mut kept = DbgGraph::new(graph.k());
+    let mut ids: HashMap<NodeId, NodeId> = HashMap::new();
+    for node in graph.node_indices().filter(|&node| !dropped(node)) {
+        if let Some(segment) = graph.node_weight(node) {
+            ids.insert(node, kept.add_node(segment.clone()));
+        }
+    }
+    // A dropped segment has no edges, so every edge joins two kept segments.
+    for node in graph.node_indices() {
+        let Some(&from) = ids.get(&node) else {
+            continue;
+        };
+        for (target, edge) in graph.outgoing_edges(node) {
+            if let Some(&to) = ids.get(&target) {
+                kept.add_edge(from, to, edge);
+            }
+        }
+    }
+    Some(kept)
 }
 
 #[cfg(test)]
@@ -514,5 +557,36 @@ mod tests {
             }
         }
         assert!(checked > 0, "the test graph has no edges to check");
+    }
+
+    #[test]
+    fn written_graphs_leave_out_only_short_unlinked_segments() {
+        let k = 31;
+        let segment = |kmers: usize| NodeStruct {
+            counts: 2,
+            abs_ind: vec![0; kmers],
+            innerdir: None,
+        };
+        // Segment lengths are k + k-mers - 1: 40 nt for 10 k-mers, 1,030 nt for 1,000.
+        let mut graph = DbgGraph::new(k);
+        let _short_alone = graph.add_node(segment(10));
+        let _long_alone = graph.add_node(segment(1_000));
+        let linked = graph.add_node(segment(10));
+        let partner = graph.add_node(segment(10));
+        let looped = graph.add_node(segment(10));
+        graph.add_bi_edge(linked, partner, EdgeType::MinToMin);
+        graph.add_edge(looped, looped, EdgeType::MinToMax);
+
+        let kept = without_short_isolated_segments(&graph, 500).expect("one segment is too short");
+        let lengths: Vec<usize> = kept
+            .node_indices()
+            .map(|node| k + kept.node_weight(node).unwrap().abs_ind.len() - 1)
+            .collect();
+        assert_eq!(lengths, [1_030, 40, 40, 40]);
+        assert_eq!(kept.edge_count(), graph.edge_count(), "no link is cut");
+        assert!(
+            without_short_isolated_segments(&graph, 40).is_none(),
+            "a 40 nt segment clears a minimum of 40, as a contig of exactly the minimum does"
+        );
     }
 }

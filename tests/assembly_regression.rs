@@ -278,6 +278,49 @@ fn keep_intermediates_writes_every_assembled_k() {
     );
 }
 
+/// Graph files leave out segments with no links shorter than `--min-contig-length`, as the FASTA
+/// leaves out their contigs; linked segments stay whatever their length.
+#[test]
+fn graph_files_leave_out_short_unlinked_segments() {
+    let out = std::env::temp_dir().join(format!("sparrowhawk-graph-filter-{}", std::process::id()));
+    assemble(
+        &out,
+        &[
+            "-k",
+            "21",
+            "--output-prefix",
+            "filtered",
+            "--min-contig-length",
+            "1000",
+        ],
+    );
+    let gfa = std::fs::read_to_string(out.join("filtered_graph.gfa")).unwrap_or_default();
+    std::fs::remove_dir_all(&out).ok();
+    let records: Vec<Vec<&str>> = gfa.lines().map(|line| line.split('\t').collect()).collect();
+    let linked: Vec<&str> = records
+        .iter()
+        .filter(|fields| fields[0] == "L")
+        .flat_map(|fields| [fields[1], fields[3]])
+        .collect();
+    let segments: Vec<(&str, usize)> = records
+        .iter()
+        .filter(|fields| fields[0] == "S")
+        .map(|fields| {
+            let length = fields.iter().find_map(|field| field.strip_prefix("LN:i:"));
+            (fields[1], length.and_then(|n| n.parse().ok()).unwrap_or(0))
+        })
+        .collect();
+    let short: Vec<_> = segments
+        .iter()
+        .filter(|(id, length)| !linked.contains(id) && *length < 1_000)
+        .collect();
+    assert!(!segments.is_empty(), "the graph lost every segment");
+    assert!(
+        short.is_empty(),
+        "unlinked segments under 1,000 nt: {short:?}"
+    );
+}
+
 /// `--no-graphs` writes no graph at any k: with `--keep-intermediates`, only each k's contigs.
 #[test]
 fn no_graphs_writes_no_graph_at_any_k() {

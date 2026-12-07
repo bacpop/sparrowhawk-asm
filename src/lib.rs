@@ -102,8 +102,13 @@ pub(crate) fn post_state(_state: &str) {}
 /// A graph as DOT, GFA 1.1 and GFA 2 text, each with its file extension.
 type GraphTexts = [(&'static str, String); 3];
 
-/// The corrected graph as DOT, GFA 1.1 and GFA 2 text, each with its file extension.
-fn export_graph(graph: &DbgGraph) -> std::io::Result<GraphTexts> {
+/// The corrected graph as DOT, GFA 1.1 and GFA 2 text, each with its file extension, for the files
+/// and downloads that follow `--min-contig-length`. Segments with no links shorter than
+/// `min_contig_length` are left out: each would be a contig of its own, which the FASTA leaves out
+/// too (see `graph_works::without_short_isolated_segments`).
+fn export_graph(graph: &DbgGraph, min_contig_length: usize) -> std::io::Result<GraphTexts> {
+    let filtered = graph_works::without_short_isolated_segments(graph, min_contig_length);
+    let graph = filtered.as_ref().unwrap_or(graph);
     Ok([
         ("dot", graph.get_dot_string()),
         ("gfa", graph.get_gfa_string()),
@@ -256,7 +261,9 @@ pub fn run_cli() {
     };
     // Under --no-graphs each k is still handed over, for its contigs, but no graph text is made.
     let mut export = |graph: &DbgGraph| -> std::io::Result<Option<GraphTexts>> {
-        (!*no_graphs).then(|| export_graph(graph)).transpose()
+        (!*no_graphs)
+            .then(|| export_graph(graph, min_contig_length))
+            .transpose()
     };
     let each_step = (*keep_intermediates)
         .then_some(&mut write_step as crate::api::StepSink<'_, Option<GraphTexts>>);
@@ -526,7 +533,7 @@ impl AssemblyHelper {
             .build_opts()
             .map_err(|error| JsError::new(&error.to_string()))?;
         let mut timevec = vec![Instant::now()];
-        let mut export = |graph: &DbgGraph| export_graph(graph);
+        let mut export = |graph: &DbgGraph| export_graph(graph, opts.min_contig_length);
         let ladder = self
             .ladder
             .as_mut()
