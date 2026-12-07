@@ -50,7 +50,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 // Re-export core graph types so callers do not need to depend on sparrowhawk-graph directly.
-pub use api::{assemble, assemble_with_graph, Assembly, AssemblyOptions};
+pub use api::{
+    assemble, assemble_with_each_step, assemble_with_graph, Assembly, AssemblyOptions, LadderStep,
+};
 pub use sparrowhawk_graph::{
     CarryType, DbgGraph, EdgeId, EdgeType, EdgeWeight, Idx, NodeId, NodeStruct, SerializedContigs,
 };
@@ -145,7 +147,7 @@ pub fn run_cli() {
         min_qual,
         two_bit_reads,
         threads,
-        keep_intermediate_contigs,
+        keep_intermediates,
         no_histo,
         debug_quality_floors,
         no_graphs,
@@ -224,7 +226,6 @@ pub fn run_cli() {
 
     // Finished checks, let's put all the options in a convenient struct...
     let mut opts = BuildOpts::from(&AssemblyOptions::from(&args));
-    opts.keep_intermediate_contigs = *keep_intermediate_contigs;
     opts.no_histo = *no_histo;
     opts.debug_quality_floors = *debug_quality_floors;
     opts.output_dir = output_dir;
@@ -240,15 +241,37 @@ pub fn run_cli() {
         eprintln!("error: {error}");
         std::process::exit(1)
     });
+    // --keep-intermediates: every assembled k's contigs and graph, for debugging.
+    let min_contig_length = opts.min_contig_length;
+    let mut write_step = |step: LadderStep<'_, GraphTexts>| -> std::io::Result<()> {
+        let refused = if step.accepted { "" } else { "_rejected" };
+        let path = |what: &str| {
+            Path::new(output_dir).join(format!("{output_prefix}_k{}{refused}_{what}", step.k))
+        };
+        io_utils::save_sequences_as_fasta(step.contigs, min_contig_length, &path("contigs.fasta"))?;
+        write_graph_files(step.graph, &path("graph"))
+    };
     let mut export = |graph: &DbgGraph| export_graph(graph);
-    let export = out_path_graph
-        .is_some()
-        .then_some(&mut export as crate::api::GraphExport<'_, GraphTexts>);
+    let each_step =
+        (*keep_intermediates).then_some(&mut write_step as crate::api::StepSink<'_, GraphTexts>);
+    let wants_graph = out_path_graph.is_some() || *keep_intermediates;
+    let graph_output = wants_graph.then_some(crate::api::GraphOutput {
+        export: &mut export,
+        each_step,
+    });
 
     // A single k runs as a ladder of one step; only multi-k packs the reads for later steps.
     let built = LadderState::new(&opts, &reads, k.as_deref(), true).and_then(|mut ladder| {
-        preprocess_step(&opts, &reads, 0, &mut ladder, &mut timevec)
-            .and_then(|first| run_ladder(&opts, &reads, &mut ladder, first, &mut timevec, export))
+        preprocess_step(&opts, &reads, 0, &mut ladder, &mut timevec).and_then(|first| {
+            run_ladder(
+                &opts,
+                &reads,
+                &mut ladder,
+                first,
+                &mut timevec,
+                graph_output,
+            )
+        })
     });
 
     // The contigs, then the graph of the k they come from
@@ -256,12 +279,21 @@ pub fn run_cli() {
         eprintln!("error: {error}");
         std::process::exit(1);
     });
-    io_utils::save_sequences_as_fasta(&contigs, opts.min_contig_length, output);
-    if let (Some(texts), Some(base)) = (graph, out_path_graph.as_deref()) {
-        if let Err(error) = write_graph_files(&texts, base) {
-            eprintln!("error: {}", AssemblyError::GraphOutput(error));
-            std::process::exit(1);
-        }
+    let saved = io_utils::save_sequences_as_fasta(&contigs, min_contig_length, &output).and_then(
+        |written| {
+            log::info!(
+                "Omitted {} contigs shorter than {min_contig_length} nt from FASTA output",
+                contigs.len() - written
+            );
+            match (graph, out_path_graph.as_deref()) {
+                (Some(texts), Some(base)) => write_graph_files(&texts, base),
+                _ => Ok(()),
+            }
+        },
+    );
+    if let Err(error) = saved {
+        eprintln!("error: {}", AssemblyError::Output(error));
+        std::process::exit(1);
     }
 
     timevec.push(Instant::now());
@@ -503,7 +535,10 @@ impl AssemblyHelper {
             ladder,
             preprocessed,
             &mut timevec,
-            Some(&mut export as crate::api::GraphExport<'_, GraphTexts>),
+            Some(crate::api::GraphOutput::<'_, GraphTexts> {
+                export: &mut export,
+                each_step: None,
+            }),
         )
         .map_err(|error| JsError::new(&error.to_string()))?;
         post_state("assembly:saving");

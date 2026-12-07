@@ -238,3 +238,42 @@ fn a_stopped_multik_ladder_still_writes_its_graph() {
         "graph file sizes (dot, gfa, gfa2): {sizes:?}"
     );
 }
+
+/// `--keep-intermediates` writes every accepted k's contigs and graph, and the final contigs are the
+/// last accepted k's.
+#[test]
+fn keep_intermediates_writes_every_assembled_k() {
+    let out =
+        std::env::temp_dir().join(format!("sparrowhawk-intermediates-{}", std::process::id()));
+    assemble(
+        &out,
+        &[
+            "-k",
+            "21,31",
+            "--output-prefix",
+            "steps",
+            "--keep-intermediates",
+        ],
+    );
+    let read = |name: &str| std::fs::read(out.join(name)).ok();
+    let accepted: Vec<usize> = [21, 31]
+        .into_iter()
+        .filter(|k| read(&format!("steps_k{k}_contigs.fasta")).is_some())
+        .collect();
+    let graphs = accepted.iter().all(|k| {
+        ["dot", "gfa", "gfa2"].iter().all(|extension| {
+            read(&format!("steps_k{k}_graph.{extension}")).is_some_and(|text| !text.is_empty())
+        })
+    });
+    let last = accepted
+        .last()
+        .and_then(|k| read(&format!("steps_k{k}_contigs.fasta")));
+    let final_contigs = read("steps_contigs.fasta");
+    std::fs::remove_dir_all(&out).ok();
+    assert_eq!(accepted.first(), Some(&21), "the first k is always kept");
+    assert!(graphs, "a per-k graph file is missing or empty");
+    assert_eq!(
+        last, final_contigs,
+        "the final contigs are the last accepted k's"
+    );
+}

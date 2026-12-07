@@ -192,7 +192,6 @@ impl<'a> From<&AssemblyOptions> for BuildOpts<'a> {
             ec_ratio: o.ec_ratio,
             ec_require_both_flanks: o.ec_require_both_flanks,
             min_contig_length: o.min_contig_length,
-            keep_intermediate_contigs: false,
             no_histo: true,
             debug_quality_floors: false,
             output_dir: "",
@@ -205,6 +204,30 @@ impl<'a> From<&AssemblyOptions> for BuildOpts<'a> {
 pub(crate) type GraphSink<'a> = &'a mut dyn FnMut(&DbgGraph) -> io::Result<()>;
 /// Exports a corrected graph, before its collapse, into a value the run keeps once the graph is gone.
 pub(crate) type GraphExport<'a, T> = &'a mut dyn FnMut(&DbgGraph) -> io::Result<T>;
+/// Receives every k a run assembles, accepted or refused.
+pub(crate) type StepSink<'a, T> = &'a mut dyn FnMut(LadderStep<'_, T>) -> io::Result<()>;
+
+/// One k a run assembled, as [`assemble_with_each_step`] hands it over.
+pub struct LadderStep<'a, T> {
+    /// The k-mer size.
+    pub k: usize,
+    /// Whether the run kept this k. A later k whose cutoff was unresolved is refused after assembly
+    /// if it did not raise auN; the previous k's contigs and graph then stand.
+    pub accepted: bool,
+    /// Every contig this k spelled, before the minimum-length filter, which
+    /// [`PackedSeqs::write_fasta`] applies.
+    pub contigs: &'a PackedSeqs,
+    /// This k's corrected graph, before its collapse, as `export` made it.
+    pub graph: &'a T,
+}
+
+/// What a run does with each k's corrected graph.
+pub(crate) struct GraphOutput<'a, T> {
+    /// Turns the graph into a value the run keeps once the graph is gone.
+    pub(crate) export: GraphExport<'a, T>,
+    /// Also hands over every assembled k, accepted or refused.
+    pub(crate) each_step: Option<StepSink<'a, T>>,
+}
 
 /// Completed contigs stored in two bits per base, with no fully decoded assembly copy.
 pub struct Assembly {
@@ -262,8 +285,37 @@ pub fn assemble_with_graph<S: ReadSource, T>(
     options: &AssemblyOptions,
     export: &mut dyn FnMut(&DbgGraph) -> io::Result<T>,
 ) -> Result<(Assembly, T), AssemblyError> {
-    let (assembly, graph) = assemble_inner(reads, options, Some(export))?;
-    // A successful run has assembled its first k at least, so this error is never expected.
+    let output = GraphOutput {
+        export,
+        each_step: None,
+    };
+    final_graph(assemble_inner(reads, options, Some(output)))
+}
+
+/// Assemble as [`assemble_with_graph`] does, and also hand every k the run assembles to `each_step`,
+/// in ladder order, once the run has decided whether to keep it: for debugging, every intermediate
+/// set of contigs and graph. A k refused after assembly comes with `accepted` false; a k refused for
+/// too low a coverage peak is never assembled, so it doesn't come at all. Errors from either callback
+/// are fatal.
+pub fn assemble_with_each_step<S: ReadSource, T>(
+    reads: &S,
+    options: &AssemblyOptions,
+    export: &mut dyn FnMut(&DbgGraph) -> io::Result<T>,
+    each_step: &mut dyn FnMut(LadderStep<'_, T>) -> io::Result<()>,
+) -> Result<(Assembly, T), AssemblyError> {
+    let output = GraphOutput {
+        export,
+        each_step: Some(each_step),
+    };
+    final_graph(assemble_inner(reads, options, Some(output)))
+}
+
+/// The final graph of a run with a graph output. A successful run has assembled its first k at least,
+/// so this error is never expected.
+fn final_graph<T>(
+    result: Result<(Assembly, Option<T>), AssemblyError>,
+) -> Result<(Assembly, T), AssemblyError> {
+    let (assembly, graph) = result?;
     let graph =
         graph.ok_or_else(|| AssemblyError::GraphOutput(io::Error::other("no k was assembled")))?;
     Ok((assembly, graph))
@@ -272,7 +324,7 @@ pub fn assemble_with_graph<S: ReadSource, T>(
 fn assemble_inner<S: ReadSource, T>(
     reads: &S,
     options: &AssemblyOptions,
-    export: Option<GraphExport<'_, T>>,
+    output: Option<GraphOutput<'_, T>>,
 ) -> Result<(Assembly, Option<T>), AssemblyError> {
     options.validate()?;
     let opts = BuildOpts::from(options);
@@ -280,7 +332,7 @@ fn assemble_inner<S: ReadSource, T>(
     let mut times = vec![Instant::now()];
     let mut state = LadderState::new(&opts, reads, requested, !cfg!(target_family = "wasm"))?;
     let first = preprocess_step(&opts, reads, 0, &mut state, &mut times)?;
-    let (sequences, graph) = run_ladder(&opts, reads, &mut state, first, &mut times, export)?;
+    let (sequences, graph) = run_ladder(&opts, reads, &mut state, first, &mut times, output)?;
     Ok((
         Assembly {
             sequences,

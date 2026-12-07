@@ -4,28 +4,16 @@ use crate::preprocessing::read_store::PackedSeqs;
 use crate::utils::bit_encoding::decode_base;
 #[cfg(target_family = "wasm")]
 use flate2::{write::GzEncoder, Compression};
-use std::fs::File;
-use std::io::{stdout, BufWriter, Write};
+use std::io::Write;
 #[cfg(not(target_family = "wasm"))]
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, BufWriter},
+    path::Path,
+};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::utils::reads::InputFastx;
-
-/// Set a buffered stream to write to.
-///
-/// Either a file (if [`Some`]) or stdout otherwise (if [`None`]).
-pub fn set_ostream(oprefix: &Option<String>) -> BufWriter<Box<dyn Write>> {
-    let out_writer = match oprefix {
-        Some(prefix) => {
-            let path = Path::new(prefix);
-            Box::new(File::create(path).unwrap()) as Box<dyn Write>
-        }
-        None => Box::new(stdout()) as Box<dyn Write>,
-    };
-    BufWriter::new(out_writer)
-}
 
 /// Obtain a list of input files and names from command line input.
 ///
@@ -176,19 +164,24 @@ pub(crate) fn gzipped(
         .expect("writing to memory cannot fail")
 }
 
-/// Writes spelled contigs of at least `min_contig_length` bases as FASTA to `outfile`.
+/// Writes spelled contigs of at least `min_contig_length` bases as FASTA to `path`, returning how many
+/// were written. Errors name the path.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn save_sequences_as_fasta(
     seqs: &PackedSeqs,
     min_contig_length: usize,
-    outfile: PathBuf,
-) {
-    let mut wbuf = set_ostream(&Some(outfile.into_os_string().into_string().unwrap()));
-    let written =
-        write_fasta(seqs, min_contig_length, &mut wbuf).expect("cannot write the contigs");
-    log::info!(
-        "Omitted {} contigs shorter than {min_contig_length} nt from FASTA output",
-        seqs.len() - written
-    );
+    path: &Path,
+) -> std::io::Result<usize> {
+    let write = || {
+        let mut out = BufWriter::new(File::create(path)?);
+        let written = write_fasta(seqs, min_contig_length, &mut out)?;
+        // Dropping a BufWriter would ignore a failed final write.
+        out.flush()?;
+        Ok(written)
+    };
+    write().map_err(|error: std::io::Error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    })
 }
 
 #[cfg(test)]

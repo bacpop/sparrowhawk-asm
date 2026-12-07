@@ -248,9 +248,11 @@ pub struct Args {
     #[arg(long, default_value_t = DEFAULT_MIN_CONTIG_LENGTH_NTS)]
     pub min_contig_length: usize,
 
-    /// Multi-k: also write each intermediate k's contigs as `<prefix>_k<k>_contigs.fasta`.
-    #[arg(long, default_value_t = false)]
-    pub keep_intermediate_contigs: bool,
+    /// Also write every assembled k's contigs and corrected graph, for debugging, as
+    /// `<prefix>_k<k>_contigs.fasta` and `<prefix>_k<k>_graph.{dot,gfa,gfa2}`; a k refused after
+    /// assembly gets `_rejected` after the k. Independent of --no-graphs.
+    #[arg(long, alias = "keep-intermediate-contigs", default_value_t = false)]
+    pub keep_intermediates: bool,
 
     /// By default, Sparrowhawk draws the k-mer spectrum twice, linear and logarithmic (_log), each as
     /// PNG and SVG, beside the contigs. Use this argument to disable it.

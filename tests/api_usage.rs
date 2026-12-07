@@ -2,14 +2,14 @@
 #![cfg(not(target_family = "wasm"))]
 
 use sparrowhawk_asm::{
-    assemble, assemble_with_graph,
+    assemble, assemble_with_each_step, assemble_with_graph,
     graph_works::{
         spelling::{spell_contigs, spell_path, SpellError},
         Assemble, BasicAsm, Contigs,
     },
     preprocessing::{preprocessing, read_store::ReadStore, PassInput, PreprocessingOptions},
-    Assembly, AssemblyError, AssemblyOptions, InputFiles, IteratorSource, NodeStruct, OwnedRecord,
-    QualOpts, ReadSource,
+    Assembly, AssemblyError, AssemblyOptions, InputFiles, IteratorSource, LadderStep, NodeStruct,
+    OwnedRecord, QualOpts, ReadSource,
 };
 use std::{
     cell::Cell,
@@ -471,6 +471,24 @@ fn the_graph_comes_from_the_last_accepted_k() {
     )
     .unwrap();
     assert_eq!(Some(&k), assembly.completed_k_values().last());
+}
+#[test]
+fn each_step_reports_every_assembled_k() {
+    let mut steps = Vec::new();
+    let (assembly, k) = assemble_with_each_step(
+        &files(),
+        &fixed(&[21, 31]),
+        &mut |graph: &sparrowhawk_asm::DbgGraph| Ok(graph.k()),
+        &mut |step: LadderStep<'_, usize>| {
+            steps.push((step.k, step.accepted, *step.graph));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let accepted: Vec<usize> = steps.iter().filter(|s| s.1).map(|s| s.0).collect();
+    assert_eq!(accepted, assembly.completed_k_values());
+    assert!(steps.iter().all(|&(k, _, graph_k)| k == graph_k));
+    assert_eq!(Some(&k), accepted.last());
 }
 #[test]
 fn repeated_calls_work_without_global_initialisation() {

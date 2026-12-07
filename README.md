@@ -136,10 +136,15 @@ class), and counts every later k from there. If you prefer to do a faster, singl
 
 In the same folder as the output FASTA file, the graph before collapsing will be exported in [DOT](https://en.wikipedia.org/wiki/DOT_%28graph_description_language%29), and [GFA](https://gfa-spec.github.io/GFA-spec/) versions 1.1 and 2 as `prefix_graph.dot`, `prefix_graph.gfa`, and `prefix_graph.gfa2` respectively; in a multi-k run, it is the graph of the last k accepted, the one the contigs come from. Two native diagnostic plots of the k-mer frequency spectrum are saved beside them: `prefix_kmerspectrum.png`, linear and capped at three times the empirical peak's height (unbounded without a peak), and `prefix_kmerspectrum_log.png`, with a logarithmic Y axis. Each is also written as SVG. Runs using automatic count selection overlay the fitted error, single-copy, and repeat components, the total mixture, the empirical valley and peak, the fitted single-copy mean and mode, and the error/genome crossover. With Bloom counting, the plots show both the rescaled sketch used for fitting and the raw Bloom count map. These optional files can be avoided with the corresponding arguments.
 
+`--keep-intermediates` also writes, for debugging, every assembled k's contigs and corrected graph as `prefix_k<k>_contigs.fasta` and `prefix_k<k>_graph.{dot,gfa,gfa2}`. A k refused after assembly (an unresolved cutoff that did not raise auN) is written with `_rejected` after the k; a k refused for too low a coverage peak is never assembled, so it leaves no files. `--keep-intermediate-contigs` is an alias.
+
 ## Rust library API
 
 Use `assemble()` with `AssemblyOptions` for the complete assembly pipeline, or run
 preprocessing, graph assembly, spelling, and FASTA writing separately.
+`assemble_with_graph()` also returns the corrected graph of the k the contigs come from, as an
+export closure made it; `assemble_with_each_step()` also hands every assembled k, accepted or
+refused, to a callback, with its contigs and its graph.
 
 To use this checkout as a dependency, adjust the path below:
 
