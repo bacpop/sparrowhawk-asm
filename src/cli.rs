@@ -250,7 +250,7 @@ pub struct Args {
 
     /// Also write every assembled k's contigs and corrected graph, for debugging, as
     /// `<prefix>_k<k>_contigs.fasta` and `<prefix>_k<k>_graph.{dot,gfa,gfa2}`; a k refused after
-    /// assembly gets `_rejected` after the k. Independent of --no-graphs.
+    /// assembly gets `_rejected` after the k. With --no-graphs, only the contigs.
     #[arg(long, alias = "keep-intermediate-contigs", default_value_t = false)]
     pub keep_intermediates: bool,
 
@@ -265,7 +265,8 @@ pub struct Args {
     pub debug_quality_floors: bool,
 
     /// By default, Sparrowhawk will extract the graph just before collapse and save it in your output folder
-    /// in the DOT, GFAv1.1 and GFAv2 formats. Use this argument if you want it to not do this
+    /// in the DOT, GFAv1.1 and GFAv2 formats. Use this argument if you want it to not do this, for
+    /// the final graph and for the per-k graphs of --keep-intermediates alike.
     #[arg(long, default_value_t = false)]
     pub no_graphs: bool,
 

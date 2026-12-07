@@ -241,21 +241,27 @@ pub fn run_cli() {
         eprintln!("error: {error}");
         std::process::exit(1)
     });
-    // --keep-intermediates: every assembled k's contigs and graph, for debugging.
+    // --keep-intermediates: every assembled k's contigs, and its graph unless --no-graphs.
     let min_contig_length = opts.min_contig_length;
-    let mut write_step = |step: LadderStep<'_, GraphTexts>| -> std::io::Result<()> {
+    let mut write_step = |step: LadderStep<'_, Option<GraphTexts>>| -> std::io::Result<()> {
         let refused = if step.accepted { "" } else { "_rejected" };
         let path = |what: &str| {
             Path::new(output_dir).join(format!("{output_prefix}_k{}{refused}_{what}", step.k))
         };
         io_utils::save_sequences_as_fasta(step.contigs, min_contig_length, &path("contigs.fasta"))?;
-        write_graph_files(step.graph, &path("graph"))
+        match step.graph {
+            Some(texts) => write_graph_files(texts, &path("graph")),
+            None => Ok(()),
+        }
     };
-    let mut export = |graph: &DbgGraph| export_graph(graph);
-    let each_step =
-        (*keep_intermediates).then_some(&mut write_step as crate::api::StepSink<'_, GraphTexts>);
-    let wants_graph = out_path_graph.is_some() || *keep_intermediates;
-    let graph_output = wants_graph.then_some(crate::api::GraphOutput {
+    // Under --no-graphs each k is still handed over, for its contigs, but no graph text is made.
+    let mut export = |graph: &DbgGraph| -> std::io::Result<Option<GraphTexts>> {
+        (!*no_graphs).then(|| export_graph(graph)).transpose()
+    };
+    let each_step = (*keep_intermediates)
+        .then_some(&mut write_step as crate::api::StepSink<'_, Option<GraphTexts>>);
+    let wants_output = out_path_graph.is_some() || *keep_intermediates;
+    let graph_output = wants_output.then_some(crate::api::GraphOutput {
         export: &mut export,
         each_step,
     });
@@ -285,7 +291,7 @@ pub fn run_cli() {
                 "Omitted {} contigs shorter than {min_contig_length} nt from FASTA output",
                 contigs.len() - written
             );
-            match (graph, out_path_graph.as_deref()) {
+            match (graph.flatten(), out_path_graph.as_deref()) {
                 (Some(texts), Some(base)) => write_graph_files(&texts, base),
                 _ => Ok(()),
             }

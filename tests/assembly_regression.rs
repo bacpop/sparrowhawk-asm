@@ -277,3 +277,36 @@ fn keep_intermediates_writes_every_assembled_k() {
         "the final contigs are the last accepted k's"
     );
 }
+
+/// `--no-graphs` writes no graph at any k: with `--keep-intermediates`, only each k's contigs.
+#[test]
+fn no_graphs_writes_no_graph_at_any_k() {
+    let out = std::env::temp_dir().join(format!("sparrowhawk-no-graphs-{}", std::process::id()));
+    assemble(
+        &out,
+        &[
+            "-k",
+            "21,31",
+            "--output-prefix",
+            "bare",
+            "--keep-intermediates",
+            "--no-graphs",
+        ],
+    );
+    let names: Vec<String> = std::fs::read_dir(&out)
+        .map(|dir| {
+            dir.flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    std::fs::remove_dir_all(&out).ok();
+    assert!(
+        names.iter().any(|name| name == "bare_k21_contigs.fasta"),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("_graph.")),
+        "graph files were written: {names:?}"
+    );
+}
