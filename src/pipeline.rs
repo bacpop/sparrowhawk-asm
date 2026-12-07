@@ -418,7 +418,7 @@ fn assemble_step<T>(
 }
 
 /// Assemble one step and keep its contigs for the next k. Returns the step's graph as `export` made it.
-n assemble_step_at<IntT: for<'a> UInt<'a>, T>(
+fn assemble_step_at<IntT: for<'a> UInt<'a>, T>(
     opts: &BuildOpts,
     step: usize,
     state: &mut LadderState,
