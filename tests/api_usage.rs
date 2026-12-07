@@ -452,7 +452,7 @@ fn fasta_filter_matches_contig_iterator() {
 #[test]
 fn graph_callback_error_is_propagated() {
     let mut calls = 0;
-    let mut callback = |_: &sparrowhawk_asm::DbgGraph| {
+    let mut callback = |_: &sparrowhawk_asm::DbgGraph| -> io::Result<()> {
         calls += 1;
         Err(io::Error::other("graph failed"))
     };
@@ -461,6 +461,16 @@ fn graph_callback_error_is_propagated() {
         Err(AssemblyError::GraphOutput(_))
     ));
     assert_eq!(calls, 1);
+}
+#[test]
+fn the_graph_comes_from_the_last_accepted_k() {
+    let (assembly, k) = assemble_with_graph(
+        &files(),
+        &fixed(&[21, 31]),
+        &mut |graph: &sparrowhawk_asm::DbgGraph| Ok(graph.k()),
+    )
+    .unwrap();
+    assert_eq!(Some(&k), assembly.completed_k_values().last());
 }
 #[test]
 fn repeated_calls_work_without_global_initialisation() {

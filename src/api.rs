@@ -201,8 +201,10 @@ impl<'a> From<&AssemblyOptions> for BuildOpts<'a> {
     }
 }
 
-// Internal shorthand; public signatures spell out the callback contract.
+// Internal shorthands; public signatures spell out the callback contracts.
 pub(crate) type GraphSink<'a> = &'a mut dyn FnMut(&DbgGraph) -> io::Result<()>;
+/// Exports a corrected graph, before its collapse, into a value the run keeps once the graph is gone.
+pub(crate) type GraphExport<'a, T> = &'a mut dyn FnMut(&DbgGraph) -> io::Result<T>;
 
 /// Completed contigs stored in two bits per base, with no fully decoded assembly copy.
 pub struct Assembly {
@@ -248,38 +250,46 @@ pub fn assemble<S: ReadSource>(
     reads: &S,
     options: &AssemblyOptions,
 ) -> Result<Assembly, AssemblyError> {
-    assemble_inner(reads, options, None)
+    assemble_inner::<S, ()>(reads, options, None).map(|(assembly, _)| assembly)
 }
 
-/// Assemble with a borrowed corrected graph callback, before collapse at the final resolved k.
-/// This allows you to e.g. save the graph before we collapse it, or check it out yourself
-/// Biologically stopped ladders and unresolved final steps send no graph. Callback errors are fatal.
-pub fn assemble_with_graph<S: ReadSource>(
+/// Assemble, and return the corrected graph, before its collapse, of the k the contigs come from, as
+/// `export` made it: `export` turns the graph into a value of yours (its GFA text, its node count, …)
+/// while the graph exists. A multi-k ladder exports at every k it assembles, since a later k may still
+/// be refused, and returns the export of the last k it accepted. Export errors are fatal.
+pub fn assemble_with_graph<S: ReadSource, T>(
     reads: &S,
     options: &AssemblyOptions,
-    graph_sink: &mut dyn FnMut(&DbgGraph) -> io::Result<()>,
-) -> Result<Assembly, AssemblyError> {
-    assemble_inner(reads, options, Some(graph_sink))
+    export: &mut dyn FnMut(&DbgGraph) -> io::Result<T>,
+) -> Result<(Assembly, T), AssemblyError> {
+    let (assembly, graph) = assemble_inner(reads, options, Some(export))?;
+    // A successful run has assembled its first k at least, so this error is never expected.
+    let graph =
+        graph.ok_or_else(|| AssemblyError::GraphOutput(io::Error::other("no k was assembled")))?;
+    Ok((assembly, graph))
 }
 
-fn assemble_inner<S: ReadSource>(
+fn assemble_inner<S: ReadSource, T>(
     reads: &S,
     options: &AssemblyOptions,
-    graph_sink: Option<GraphSink<'_>>,
-) -> Result<Assembly, AssemblyError> {
+    export: Option<GraphExport<'_, T>>,
+) -> Result<(Assembly, Option<T>), AssemblyError> {
     options.validate()?;
     let opts = BuildOpts::from(options);
     let requested = (!options.k_values.is_empty()).then_some(options.k_values.as_slice());
     let mut times = vec![Instant::now()];
     let mut state = LadderState::new(&opts, reads, requested, !cfg!(target_family = "wasm"))?;
     let first = preprocess_step(&opts, reads, 0, &mut state, &mut times)?;
-    let sequences = run_ladder(&opts, reads, &mut state, first, &mut times, graph_sink)?;
-    Ok(Assembly {
-        sequences,
-        min_contig_length: options.min_contig_length,
-        completed_k_values: state.ks[..state.completed_steps].to_vec(),
-        stopped_at: state.stopped_at.take(),
-    })
+    let (sequences, graph) = run_ladder(&opts, reads, &mut state, first, &mut times, export)?;
+    Ok((
+        Assembly {
+            sequences,
+            min_contig_length: options.min_contig_length,
+            completed_k_values: state.ks[..state.completed_steps].to_vec(),
+            stopped_at: state.stopped_at.take(),
+        },
+        graph,
+    ))
 }
 
 #[cfg(not(target_family = "wasm"))]

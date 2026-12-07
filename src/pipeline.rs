@@ -401,32 +401,31 @@ where
 // Assembling one k
 
 /// Assemble ladder step `step` at its width.
-fn assemble_step(
+fn assemble_step<T>(
     opts: &BuildOpts,
     step: usize,
     state: &mut LadderState,
     counted: Preprocessed,
     timevec: &mut Vec<Instant>,
-    graph_sink: &mut Option<crate::api::GraphSink<'_>>,
-) -> Result<(), AssemblyError> {
+    export: &mut Option<crate::api::GraphExport<'_, T>>,
+) -> Result<Option<T>, AssemblyError> {
     match counted {
-        Preprocessed::W64(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W128(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W256(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
-        Preprocessed::W512(c) => assemble_step_at(opts, step, state, c, timevec, graph_sink),
+        Preprocessed::W64(c) => assemble_step_at(opts, step, state, c, timevec, export),
+        Preprocessed::W128(c) => assemble_step_at(opts, step, state, c, timevec, export),
+        Preprocessed::W256(c) => assemble_step_at(opts, step, state, c, timevec, export),
+        Preprocessed::W512(c) => assemble_step_at(opts, step, state, c, timevec, export),
     }
 }
 
-/// Assemble one step and keep its contigs for the next k. The graph goes to `graph_sink` only at the
-/// last k, and only when its contigs are sure to be kept.
-fn assemble_step_at<IntT: for<'a> UInt<'a>>(
+/// Assemble one step and keep its contigs for the next k. Returns the step's graph as `export` made it.
+n assemble_step_at<IntT: for<'a> UInt<'a>, T>(
     opts: &BuildOpts,
     step: usize,
     state: &mut LadderState,
     mut assembly: preprocessing::PreprocessedK<IntT>,
     timevec: &mut Vec<Instant>,
-    graph_sink: &mut Option<crate::api::GraphSink<'_>>,
-) -> Result<(), AssemblyError> {
+    export: &mut Option<crate::api::GraphExport<'_, T>>,
+) -> Result<Option<T>, AssemblyError> {
     let k = state.ks[step];
     // An unresolved cutoff must beat the previous contigs, so they are kept until it has; otherwise
     // they are carried into the count-map by now and dead weight.
@@ -434,19 +433,20 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
     let previous = unresolved.then(|| std::mem::replace(&mut state.contigs, PackedSeqs::new(true)));
     state.contigs = PackedSeqs::new(true);
 
-    let last = step + 1 == state.ks.len();
-    // A k that may still be rejected sends no graph, as a stopped ladder never has.
-    let sink = if last && !unresolved {
-        graph_sink.take()
-    } else {
-        None
+    let wants_graph = export.is_some();
+    let mut exported = None;
+    let mut keep = |graph: &crate::DbgGraph| -> std::io::Result<()> {
+        if let Some(export) = export.as_mut() {
+            exported = Some(export(graph)?);
+        }
+        Ok(())
     };
     let correction = opts.correction(k, assembly.genomic_peak, assembly.used_min_count);
     let contigs = graph_works::BasicAsm::assemble_timed::<IntT>(
         k,
         &mut assembly.kmers,
         &mut Some(timevec),
-        sink,
+        wants_graph.then_some(&mut keep as crate::api::GraphSink<'_>),
         correction,
     )?;
     state.contigs = crate::graph_works::spelling::spell_contigs::<IntT>(
@@ -459,6 +459,7 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
         state.contigs.len(),
         state.contigs.iter().map(|s| s.len()).sum::<usize>()
     );
+    let last = step + 1 == state.ks.len();
     if !last && opts.keep_intermediate_contigs {
         let path =
             Path::new(opts.output_dir).join(format!("{}_k{k}_contigs.fasta", opts.output_prefix));
@@ -477,7 +478,7 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>>(
             "k={k}: kept despite an unresolved cutoff, as auN rose from {old:.1} to {new:.1}."
         );
     }
-    Ok(())
+    Ok(exported)
 }
 
 // The ladder
@@ -600,31 +601,30 @@ fn aun(contigs: &PackedSeqs, min_len: usize) -> f64 {
 }
 
 /// Assemble the ladder from its first k, already counted, to its last; each later k is counted with
-/// the previous contigs carried in. A biological rejection keeps the previous contigs;
-/// input, spelling, and graph-output errors abort the run.
-pub(crate) fn run_ladder<S: ReadSource>(
+/// the previous contigs carried in. Returns the contigs, and the graph `export` made of the k they come
+/// from. A biological rejection keeps the previous contigs and graph; input, spelling, and
+/// graph-output errors abort the run.
+pub(crate) fn run_ladder<S: ReadSource, T>(
     opts: &BuildOpts,
     reads: &S,
     state: &mut LadderState,
     first: Preprocessed,
     timevec: &mut Vec<Instant>,
-    mut graph_sink: Option<crate::api::GraphSink<'_>>,
-) -> Result<PackedSeqs, AssemblyError> {
+    mut export: Option<crate::api::GraphExport<'_, T>>,
+) -> Result<(PackedSeqs, Option<T>), AssemblyError> {
     let mut counted = Ok(first);
     let mut step = 0;
+    let mut graph = None;
     loop {
-        let outcome =
-            counted.and_then(|c| assemble_step(opts, step, state, c, timevec, &mut graph_sink));
-        if let Err(error) = outcome {
-            match error {
-                AssemblyError::Preprocessing(error) if step > 0 => {
-                    let reason = error.to_string();
-                    log::warn!("Stopping the multi-k ladder at k={}: {reason}. Keeping the k={} contigs; a stopped ladder writes no graph.", state.ks[step], state.ks[step - 1]);
-                    state.stopped_at = Some((state.ks[step], reason));
-                    break;
-                }
-                error => return Err(error),
+        match counted.and_then(|c| assemble_step(opts, step, state, c, timevec, &mut export)) {
+            Ok(exported) => graph = exported,
+            Err(AssemblyError::Preprocessing(error)) if step > 0 => {
+                let reason = error.to_string();
+                log::warn!("Stopping the multi-k ladder at k={}: {reason}. Keeping the k={} contigs and graph.", state.ks[step], state.ks[step - 1]);
+                state.stopped_at = Some((state.ks[step], reason));
+                break;
             }
+            Err(error) => return Err(error),
         }
         state.completed_steps = step + 1;
         step += 1;
@@ -633,7 +633,10 @@ pub(crate) fn run_ladder<S: ReadSource>(
         }
         counted = preprocess_step(opts, reads, step, state, timevec);
     }
-    Ok(std::mem::replace(&mut state.contigs, PackedSeqs::new(true)))
+    Ok((
+        std::mem::replace(&mut state.contigs, PackedSeqs::new(true)),
+        graph,
+    ))
 }
 
 /// The ceiling for later k: the higher of two consecutive choices once both are below the current
@@ -936,7 +939,9 @@ mod multik_tests {
             let mut timevec = vec![Instant::now()];
             let mut ladder = LadderState::new(opts, &reads, ks, in_memory).unwrap();
             let first = preprocess_step(opts, &reads, 0, &mut ladder, &mut timevec).unwrap();
-            ascii(&run_ladder(opts, &reads, &mut ladder, first, &mut timevec, None).unwrap())
+            let (contigs, _) =
+                run_ladder::<_, ()>(opts, &reads, &mut ladder, first, &mut timevec, None).unwrap();
+            ascii(&contigs)
         };
         // The default ladder at the automatic floors, and a short one at a fixed floor, whose 4-bit
         // store holds a single class.
@@ -1009,21 +1014,17 @@ mod multik_tests {
                 Preprocessed::W64(c) => assert_eq!(c.chosen_min_qual, 0),
                 _ => panic!("k=21 must use u64"),
             }
-            let mut graphs = 0;
-            let mut count_graph = |_: &DbgGraph| {
-                graphs += 1;
-                Ok(())
-            };
-            let result = run_ladder(
+            let mut export_k = |graph: &DbgGraph| Ok(graph.k());
+            let (result, graph) = run_ladder(
                 &opts,
                 &reads,
                 &mut state,
                 first,
                 &mut times,
-                Some(&mut count_graph),
+                Some(&mut export_k as crate::api::GraphExport<'_, usize>),
             )
             .unwrap();
-            assert_eq!(graphs, 1, "two bits {two_bit}: k=31 must be kept");
+            assert_eq!(graph, Some(31), "two bits {two_bit}: k=31 must be kept");
             assert_eq!(
                 reads.opens.get(),
                 1,
@@ -1040,8 +1041,8 @@ mod multik_tests {
     }
 
     /// A later k whose single-copy peak is below `MIN_LADDER_PEAK` is not assembled: the ladder ends on
-    /// the previous k's contigs and sends no graph. At k=145 the simulated reads see each k-mer at
-    /// most 4 times.
+    /// the previous k's contigs and graph. At k=145 the simulated reads see each k-mer at most 4
+    /// times.
     #[test]
     fn a_later_k_with_too_low_a_peak_stops_the_ladder() {
         let (genome, reads) = simulated_reads();
@@ -1049,7 +1050,7 @@ mod multik_tests {
         let mut times = vec![Instant::now()];
         let mut state = LadderState::new(&opts, &reads, Some(&[21, 145]), true).unwrap();
         let first = preprocess_step(&opts, &reads, 0, &mut state, &mut times).unwrap();
-        assemble_step(&opts, 0, &mut state, first, &mut times, &mut None).unwrap();
+        assemble_step::<()>(&opts, 0, &mut state, first, &mut times, &mut None).unwrap();
         let k21 = ascii(&state.contigs);
         assert!(spells(&k21, &genome), "no k=21 contig spells the genome");
         let Err(error) = preprocess_step(&opts, &reads, 1, &mut state, &mut times) else {
@@ -1059,28 +1060,24 @@ mod multik_tests {
 
         let mut state = LadderState::new(&opts, &reads, Some(&[21, 145]), true).unwrap();
         let first = preprocess_step(&opts, &reads, 0, &mut state, &mut times).unwrap();
-        let mut graphs = 0;
-        let mut count_graph = |_: &DbgGraph| {
-            graphs += 1;
-            Ok(())
-        };
-        let contigs = run_ladder(
+        let mut export_k = |graph: &DbgGraph| Ok(graph.k());
+        let (contigs, graph) = run_ladder(
             &opts,
             &reads,
             &mut state,
             first,
             &mut times,
-            Some(&mut count_graph),
+            Some(&mut export_k as crate::api::GraphExport<'_, usize>),
         )
         .unwrap();
         assert_eq!(ascii(&contigs), k21);
         assert_eq!(state.completed_steps, 1);
         assert_eq!(state.stopped_at.as_ref().map(|(k, _)| *k), Some(145));
-        assert_eq!(graphs, 0, "a stopped ladder sends no graph");
+        assert_eq!(graph, Some(21), "a stopped ladder keeps the k=21 graph");
     }
 
     /// A later k whose cutoff is unresolved is kept only if it raises auN over the previous contigs,
-    /// which are restored otherwise; either way it sends no graph, since it might have been refused.
+    /// which are restored otherwise; it exports its graph either way, and returns it only when kept.
     /// The flag is set by hand on a resolved k=31 count: the gate reads nothing else of it.
     #[test]
     fn an_unresolved_k_is_kept_only_if_it_raises_aun() {
@@ -1110,23 +1107,23 @@ mod multik_tests {
             }
             state.contigs = previous(lengths);
             let old = ascii(&state.contigs);
-            let mut graphs = 0;
-            let mut count_graph = |_: &DbgGraph| {
-                graphs += 1;
-                Ok(())
-            };
+            let mut export_k = |graph: &DbgGraph| Ok(graph.k());
             let outcome = assemble_step(
                 &opts,
                 1,
                 &mut state,
                 counted,
                 &mut times,
-                &mut Some(&mut count_graph),
+                &mut Some(&mut export_k as crate::api::GraphExport<'_, usize>),
             );
-            assert_eq!(graphs, 0, "{lengths:?}: an unresolved k sends no graph");
             let new = ascii(&state.contigs);
             if kept {
-                assert!(outcome.is_ok(), "{lengths:?}: {:?}", outcome.err());
+                assert_eq!(
+                    outcome.as_ref().ok(),
+                    Some(&Some(31)),
+                    "{lengths:?}: {:?}",
+                    outcome.as_ref().err()
+                );
                 assert!(
                     spells(&new, &genome),
                     "{lengths:?}: no contig spells the genome"
@@ -1170,7 +1167,7 @@ mod multik_tests {
         let mut times = vec![Instant::now()];
         let mut state = LadderState::new(&opts, &source, Some(&options.k_values), false).unwrap();
         let first = preprocess_step(&opts, &source, 0, &mut state, &mut times).unwrap();
-        let result = run_ladder(&opts, &source, &mut state, first, &mut times, None);
+        let result = run_ladder::<_, ()>(&opts, &source, &mut state, first, &mut times, None);
         assert!(matches!(result, Err(crate::AssemblyError::Input(_))));
         assert_eq!(state.completed_steps, 1);
         assert!(state.stopped_at.is_none());

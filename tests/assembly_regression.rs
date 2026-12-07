@@ -214,3 +214,27 @@ fn a_simulated_window_keeps_a_dotted_prefix_in_its_graph_names() {
         );
     }
 }
+
+/// The default multi-k ladder stops early on this window, at a k whose peak is too low. Its graph
+/// files must still hold the graph of the last k it accepted.
+#[test]
+fn a_stopped_multik_ladder_still_writes_its_graph() {
+    let out =
+        std::env::temp_dir().join(format!("sparrowhawk-multik-graphs-{}", std::process::id()));
+    assemble(&out, &["--output-prefix", "multik"]);
+    let log = std::fs::read_to_string(out.join("multik_log.txt")).unwrap_or_default();
+    let sizes = ["dot", "gfa", "gfa2"].map(|extension| {
+        out.join(format!("multik_graph.{extension}"))
+            .metadata()
+            .map_or(0, |m| m.len())
+    });
+    std::fs::remove_dir_all(&out).ok();
+    assert!(
+        log.contains("Stopping the multi-k ladder"),
+        "the default ladder no longer stops early on this window, so this test checks nothing"
+    );
+    assert!(
+        sizes.iter().all(|&size| size > 0),
+        "graph file sizes (dot, gfa, gfa2): {sizes:?}"
+    );
+}

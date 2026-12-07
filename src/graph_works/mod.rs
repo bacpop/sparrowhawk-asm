@@ -37,14 +37,13 @@ impl Contigs {
 
     /// Join each collapsed contig's k-mer walk into one node before sequence spelling.
     pub fn shrink(&mut self) {
-        for ic in 0..self.serialized_contigs.len() {
-            let mut tmpv = self.serialized_contigs[ic][0].abs_ind.clone();
-            let contiglen = self.serialized_contigs[ic].len();
-            for j in 1..contiglen {
-                tmpv.extend(self.serialized_contigs[ic][j].abs_ind.clone());
+        for contig in &mut self.serialized_contigs {
+            if let Some((first, rest)) = contig.split_first_mut() {
+                for node in rest.iter() {
+                    first.abs_ind.extend_from_slice(&node.abs_ind);
+                }
             }
-            self.serialized_contigs[ic].first_mut().unwrap().abs_ind = tmpv;
-            self.serialized_contigs[ic].drain(1..);
+            contig.truncate(1);
         }
     }
 }

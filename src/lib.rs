@@ -97,20 +97,27 @@ impl fmt::Display for QualOpts {
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn post_state(_state: &str) {}
 
-/// Writes the corrected graph, before its collapse, as `<base>.dot`, `.gfa` and `.gfa2`.
+/// A graph as DOT, GFA 1.1 and GFA 2 text, each with its file extension.
+type GraphTexts = [(&'static str, String); 3];
+
+/// The corrected graph as DOT, GFA 1.1 and GFA 2 text, each with its file extension.
+fn export_graph(graph: &DbgGraph) -> std::io::Result<GraphTexts> {
+    Ok([
+        ("dot", graph.get_dot_string()),
+        ("gfa", graph.get_gfa_string()),
+        ("gfa2", graph.get_gfa2_string()),
+    ])
+}
+
+/// Writes what `export_graph` made as `<base>.dot`, `.gfa` and `.gfa2`.
 #[cfg(not(target_family = "wasm"))]
-fn write_graph_files(graph: &DbgGraph, base: &Path) -> std::io::Result<()> {
+fn write_graph_files(texts: &[(&str, String)], base: &Path) -> std::io::Result<()> {
     use std::io::Write;
     // Append extensions: replacing one would discard dots in the caller's prefix.
-    for (extension, render) in [
-        ("dot", DbgGraph::get_dot_string as fn(&DbgGraph) -> String),
-        ("gfa", DbgGraph::get_gfa_string),
-        ("gfa2", DbgGraph::get_gfa2_string),
-    ] {
+    for (extension, text) in texts {
         let mut path = base.as_os_str().to_owned();
         path.push(format!(".{extension}"));
         let mut out = std::io::BufWriter::new(std::fs::File::create(PathBuf::from(path))?);
-        let text = render(graph);
         out.write_all(text.as_bytes())?;
         out.flush()?;
     }
@@ -231,25 +238,26 @@ pub fn run_cli() {
         eprintln!("error: {error}");
         std::process::exit(1)
     });
-    let mut write_graph = out_path_graph
-        .as_deref()
-        .map(|path| move |graph: &DbgGraph| write_graph_files(graph, path));
-    let graph_sink = write_graph
-        .as_mut()
-        .map(|write| write as &mut dyn FnMut(&DbgGraph) -> std::io::Result<()>);
+    let mut export = |graph: &DbgGraph| export_graph(graph);
+    let export = out_path_graph
+        .is_some()
+        .then_some(&mut export as crate::api::GraphExport<'_, GraphTexts>);
 
     // A single k runs as a ladder of one step; only multi-k packs the reads for later steps.
     let built = LadderState::new(&opts, &reads, k.as_deref(), true).and_then(|mut ladder| {
-        preprocess_step(&opts, &reads, 0, &mut ladder, &mut timevec).and_then(|first| {
-            run_ladder(&opts, &reads, &mut ladder, first, &mut timevec, graph_sink)
-        })
+        preprocess_step(&opts, &reads, 0, &mut ladder, &mut timevec)
+            .and_then(|first| run_ladder(&opts, &reads, &mut ladder, first, &mut timevec, export))
     });
 
-    // In any case, save output contigs
-    match built {
-        Ok(contigs) => io_utils::save_sequences_as_fasta(&contigs, opts.min_contig_length, output),
-        Err(error) => {
-            eprintln!("error: {error}");
+    // The contigs, then the graph of the k they come from
+    let (contigs, graph) = built.unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    });
+    io_utils::save_sequences_as_fasta(&contigs, opts.min_contig_length, output);
+    if let (Some(texts), Some(base)) = (graph, out_path_graph.as_deref()) {
+        if let Err(error) = write_graph_files(&texts, base) {
+            eprintln!("error: {}", AssemblyError::GraphOutput(error));
             std::process::exit(1);
         }
     }
@@ -478,15 +486,7 @@ impl AssemblyHelper {
             .build_opts()
             .map_err(|error| JsError::new(&error.to_string()))?;
         let mut timevec = vec![Instant::now()];
-        let mut graph_text = None;
-        let mut keep_graph = |graph: &DbgGraph| {
-            graph_text = Some((
-                graph.get_dot_string(),
-                graph.get_gfa_string(),
-                graph.get_gfa2_string(),
-            ));
-            Ok(())
-        };
+        let mut export = |graph: &DbgGraph| export_graph(graph);
         let ladder = self
             .ladder
             .as_mut()
@@ -495,13 +495,13 @@ impl AssemblyHelper {
             .reads
             .as_ref()
             .ok_or_else(|| JsError::new("preprocess must run before assemble"))?;
-        let contigs = run_ladder(
+        let (contigs, graph) = run_ladder(
             &opts,
             reads,
             ladder,
             preprocessed,
             &mut timevec,
-            Some(&mut keep_graph),
+            Some(&mut export as crate::api::GraphExport<'_, GraphTexts>),
         )
         .map_err(|error| JsError::new(&error.to_string()))?;
         post_state("assembly:saving");
@@ -516,7 +516,9 @@ impl AssemblyHelper {
             contigs.len() - written,
             opts.min_contig_length
         );
-        let (dot, gfa, gfa2) = graph_text.unwrap_or_default();
+        let [dot, gfa, gfa2] = graph
+            .map(|texts| texts.map(|(_, text)| text))
+            .ok_or_else(|| JsError::new("no graph was exported"))?;
         self.dot_gz = io_utils::gzipped(|out| out.write_all(dot.as_bytes()));
         self.gfa_gz = io_utils::gzipped(|out| out.write_all(gfa.as_bytes()));
         self.gfa2_gz = io_utils::gzipped(|out| out.write_all(gfa2.as_bytes()));
