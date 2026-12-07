@@ -32,9 +32,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       # missing_docs (src/lib.rs:32) is a warning too, so undocumented public items fail this job.
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Native
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # The library only, as in the build job's wasm32 check: tests and examples read native files.
+      - name: wasm32
+        run: cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
 
   build:
     runs-on: ubuntu-latest
