@@ -194,20 +194,18 @@ pub(crate) fn preprocess_step<S: ReadSource>(
         _ => 512,
     };
     log::info!("k={k}: using {bits}-bit representation");
-    match k {
-        3..=32 => {
-            preprocess_step_at::<u64, S>(opts, reads, step, state, timevec).map(Preprocessed::W64)
-        }
-        33..=64 => {
-            preprocess_step_at::<u128, S>(opts, reads, step, state, timevec).map(Preprocessed::W128)
-        }
-        65..=128 => {
-            preprocess_step_at::<U256, S>(opts, reads, step, state, timevec).map(Preprocessed::W256)
-        }
-        _ => {
-            preprocess_step_at::<U512, S>(opts, reads, step, state, timevec).map(Preprocessed::W512)
-        }
-    }
+    let counted =
+        match k {
+            3..=32 => preprocess_step_at::<u64, S>(opts, reads, step, state, timevec)
+                .map(Preprocessed::W64),
+            33..=64 => preprocess_step_at::<u128, S>(opts, reads, step, state, timevec)
+                .map(Preprocessed::W128),
+            65..=128 => preprocess_step_at::<U256, S>(opts, reads, step, state, timevec)
+                .map(Preprocessed::W256),
+            _ => preprocess_step_at::<U512, S>(opts, reads, step, state, timevec)
+                .map(Preprocessed::W512),
+        };
+    counted.map_err(|error| error.at_k(k, "counting"))
 }
 
 /// The first k reads the input, packing or measuring it, and settles the ladder; a later k counts from
@@ -448,12 +446,14 @@ fn assemble_step_at<IntT: for<'a> UInt<'a>, T>(
         &mut Some(timevec),
         wants_graph.then_some(&mut keep as crate::api::GraphSink<'_>),
         correction,
-    )?;
+    )
+    .map_err(|error| error.at_k(k, "assembly"))?;
     state.contigs = crate::graph_works::spelling::spell_contigs::<IntT>(
         &contigs,
         |hash| assembly.kmers.get_packed(hash).copied(),
         k,
-    )?;
+    )
+    .map_err(|error| AssemblyError::from(error).at_k(k, "assembly"))?;
     log::info!(
         "k={k}: {} contigs, {} bases",
         state.contigs.len(),
@@ -1169,6 +1169,12 @@ mod multik_tests {
         let first = preprocess_step(&opts, &source, 0, &mut state, &mut times).unwrap();
         let result = run_ladder::<_, ()>(&opts, &source, &mut state, first, &mut times, None);
         assert!(matches!(result, Err(crate::AssemblyError::Input(_))));
+        let message = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(message.contains("k=31 during counting"), "{message}");
         assert_eq!(state.completed_steps, 1);
         assert!(state.stopped_at.is_none());
         assert_eq!(opens.get(), 2);

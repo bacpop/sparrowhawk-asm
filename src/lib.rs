@@ -157,8 +157,10 @@ pub fn run_cli() {
 
     // Create the output directory if it does not exist, so every write below can assume it is
     // there.
-    std::fs::create_dir_all(output_dir)
-        .unwrap_or_else(|e| panic!("cannot create output directory {output_dir:?}: {e}"));
+    if let Err(error) = std::fs::create_dir_all(output_dir) {
+        eprintln!("error: cannot create output directory {output_dir:?}: {error}");
+        std::process::exit(1);
+    }
 
     let outputlogfile: PathBuf = Path::new(output_dir).join(format!("{output_prefix}_log.txt"));
     if *verbose {
